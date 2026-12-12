@@ -26,6 +26,9 @@ Usage:
   ilink.py preflight  # pre-login env check: Python, cryptography, network, writable dirs (exit 0 ok / 1 fail)
   ilink.py proactive-video <to> <path>    # proactive video via cached ctx
   ilink.py proactive-voice <to> <path> <playtime_ms>   # proactive voice (dropped by channel, see send-voice)
+  ilink.py send <to> <ctx> <text> --segment [--key <id>]  # long text: split ~1500 chars/segment, paced, per-segment confirm
+  ilink.py proactive <to> <text> --segment [--key <id>]   # same, proactive channel
+  ilink.py delivery-status [--limit N]  # tri-state delivery view: server_ok_pending_echo / delivered_echo_confirmed / unknown_no_echo (JSON)
 
   --key <id> is an idempotency key (e.g. the batch's first message_id):
   a second invocation with the same key prints SEND_ALREADY_SENT and
@@ -84,6 +87,32 @@ SEND_LEDGER_TTL = 86400  # ledger entries older than this are pruned on write
 DELIVERY_PENDING_FILE = os.path.join(BRIDGE, "delivery_pending.json")  # message_id -> {to, client_id, at, kind}: sent, echo not yet seen
 DELIVERY_ECHO_TIMEOUT = 120  # seconds without an echo before a sent message is reported no_echo
 DELIVERY_PENDING_CAP = 200  # entries kept; oldest pruned first on write
+# --- Hardening constants (2026-12-12 optimized fork) -----------------------
+# context_token freshness: live observation puts the stale-context
+# 'prepare failed' signature at roughly 13 minutes after the last
+# inbound message. Treat <10min as fresh, >=13min as stale (skip the
+# doomed ctx attempt, go tokenless / proactive directly).
+CTX_FRESH_SECONDS = int(os.environ.get("ILINK_CTX_FRESH_SEC", "600"))
+CTX_STALE_SECONDS = int(os.environ.get("ILINK_CTX_STALE_SEC", "780"))
+# Media send pacing: bursts of image uploads trigger CDN HTTP 500s
+# (cross-border CDN / upload rate limiting). Enforce a minimum gap
+# between media sends across processes via a timestamp file.
+MEDIA_MIN_INTERVAL_SECONDS = float(
+    os.environ.get("ILINK_MEDIA_MIN_INTERVAL_SEC", "3"))
+MEDIA_THROTTLE_FILE = os.path.join(BRIDGE, "media_throttle.json")
+# Upload retry: only the CDN upload step is retried (a fresh filekey
+# each time, nothing delivered yet). sendmessage is never blindly
+# retried after an ambiguous failure — the ledger/client_id dedupe
+# path owns that window.
+MEDIA_UPLOAD_MAX_ATTEMPTS = int(
+    os.environ.get("ILINK_MEDIA_UPLOAD_ATTEMPTS", "3"))
+MEDIA_UPLOAD_BACKOFF_SECONDS = (5, 15, 45)
+# Long-text segmentation defaults (digest-proven: ~1500 chars/segment,
+# 3-5s apart, confirm each segment before the next).
+SEGMENT_MAX_CHARS = int(os.environ.get("ILINK_SEGMENT_MAX_CHARS", "1500"))
+SEGMENT_INTERVAL_SECONDS = float(
+    os.environ.get("ILINK_SEGMENT_INTERVAL_SEC", "4"))
+QR_VALID_HINT_SECONDS = 120  # server rotates login QR roughly every 2min
 QUOTE_CACHE_FILE = os.path.join(BRIDGE, "quote_cache.json")  # msg_id -> quoted original {text, kind, from, at, media_path?}; plus svr_id -> msg_id
 QUOTE_CACHE_LOCK_FILE = os.path.join(BRIDGE, "quote_cache.lock")  # inter-process lock for cache read-modify-write
 QUOTE_CACHE_TTL = 30 * 86400  # quoted originals older than this are pruned on write (mirrors official text retention)
@@ -103,9 +132,27 @@ ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
 ITEM_KEY = {2: "image_item", 3: "voice_item", 4: "file_item", 5: "video_item"}
 
 
+class CryptographyMissing(RuntimeError):
+    """cryptography package absent in this interpreter. Media AES
+    up/download cannot work; this is an environment problem (wrong
+    python — use the project venv), NOT a token/login failure."""
+
+
+def _import_crypto():
+    try:
+        from cryptography.hazmat.primitives.ciphers import (
+            Cipher, algorithms, modes)
+        from cryptography.hazmat.primitives.padding import PKCS7
+    except ImportError as e:
+        raise CryptographyMissing(
+            "CRYPTOGRAPHY_MISSING: this python has no 'cryptography' "
+            "package; run ilink.py with the project venv python "
+            "(media AES up/download depends on it)") from e
+    return Cipher, algorithms, modes, PKCS7
+
+
 def _aes_ecb_decrypt(ciphertext: bytes, key: bytes) -> bytes:
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    from cryptography.hazmat.primitives.padding import PKCS7
+    Cipher, algorithms, modes, PKCS7 = _import_crypto()
     cipher = Cipher(algorithms.AES(key), modes.ECB())
     dec = cipher.decryptor()
     padded = dec.update(ciphertext) + dec.finalize()
@@ -1570,12 +1617,64 @@ def headers(token=None):
     return h
 
 
+class IlinkHTTPError(Exception):
+    """An HTTP-level failure from the iLink API or the media CDN.
+
+    Carries only diagnostics safe for the send audit log: which step
+    failed, the status code, the server's x-error-message header and a
+    short body snippet. Never carries tokens or message text. Added
+    2026-12-11 after media sends failed with bare HTTP 500s and the
+    audit log could not tell getuploadurl / CDN upload / sendmessage
+    apart (it recorded only the exception type name)."""
+
+    def __init__(self, step, status, x_error=None, body=None):
+        self.step = step
+        self.status = status
+        self.x_error = x_error
+        self.body = body
+        parts = [f"HTTP {status}", f"step={step}"]
+        if x_error:
+            parts.append(f"x-error-message={x_error}")
+        if body:
+            parts.append(f"body={body}")
+        super().__init__(" ".join(parts))
+
+
+def _http_error(step, e):
+    """Wrap a urllib HTTPError as IlinkHTTPError with safe diagnostics."""
+    x_error = None
+    try:
+        if e.headers is not None:
+            x_error = e.headers.get("x-error-message")
+    except Exception:
+        pass
+    body = None
+    try:
+        raw = e.read(512)
+        if raw:
+            body = " ".join(raw.decode("utf-8", "ignore").split())[:200]
+    except Exception:
+        pass
+    return IlinkHTTPError(step, e.code, x_error, body)
+
+
+def _audit_error(e):
+    """Error string for the send audit log: type name, plus the safe
+    HTTP diagnostics when the failure came from the server."""
+    if isinstance(e, IlinkHTTPError):
+        return f"IlinkHTTPError:{e}"[:300]
+    return type(e).__name__
+
+
 def api(method, path, body=None, token=None, timeout=40):
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        raise _http_error(path.split("?")[0], e) from e
 
 
 def load_session():
@@ -1609,18 +1708,32 @@ def _print_qrcode(data):
     qrcode string, for the login loop's auto-refresh."""
     qrcode = data["qrcode"]
     img = data.get("qrcode_img_content", "")
+    fetched_at = int(time.time())
     if img.startswith("data:image/"):
         header, b64 = img.split(",", 1)
         m = re.search(r"data:image/(\w+)", header)
         ext = m.group(1) if m else "png"
-        path = os.path.join(BRIDGE, f"qrcode.{ext}")
         os.makedirs(BRIDGE, exist_ok=True)
+        raw = base64.b64decode(b64)
+        # Timestamped name: the server rotates the login QR roughly
+        # every 2 minutes, and a fixed qrcode.png written once was
+        # repeatedly re-sent long after it expired. Every fetch now
+        # lands in a fresh file; the stable qrcode.<ext> copy is
+        # overwritten in the same call so it can never be older than
+        # the last fetch either.
+        path = os.path.join(BRIDGE, f"qrcode-{fetched_at}.{ext}")
         with open(path, "wb") as f:
-            f.write(base64.b64decode(b64))
+            f.write(raw)
+        stable = os.path.join(BRIDGE, f"qrcode.{ext}")
+        with open(stable, "wb") as f:
+            f.write(raw)
         print(f"QR_IMAGE:{path}")
     elif img.startswith("http"):
+        # Render from this live URL immediately; do not cache it.
         print(f"QR_URL:{img}")
     print(f"QR_CODE:{qrcode}")
+    print(f"QR_FETCHED_AT:{fetched_at}")
+    print(f"QR_VALID_HINT_SEC:{QR_VALID_HINT_SECONDS}")
     return qrcode
 
 
@@ -2050,9 +2163,12 @@ def _send_raw(to_user_id, context_token, text, token, client_id=None):
 # only ids, outcomes and error type names.
 
 def _audit_send(direction, to_user_id, client_id, result, error=None,
-                attempt=1, elapsed_ms=None):
+                attempt=1, elapsed_ms=None, failure_class=None,
+                step=None, status=None):
     """Append one JSON line to the send audit log. Never raises: a logging
-    failure must not change the outcome of the send itself."""
+    failure must not change the outcome of the send itself.
+    failure_class/step/status are structured diagnostics (see
+    classify_send_failure); still never message text or tokens."""
     try:
         entry = {"ts": int(time.time()), "direction": direction,
                  "to": to_user_id, "client_id": client_id,
@@ -2061,6 +2177,12 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
             entry["error"] = error
         if elapsed_ms is not None:
             entry["elapsed_ms"] = elapsed_ms
+        if failure_class:
+            entry["failure_class"] = failure_class
+        if step:
+            entry["step"] = step
+        if status is not None:
+            entry["status"] = status
         with open(SEND_AUDIT_FILE, "a") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         try:
@@ -2143,6 +2265,11 @@ def _check_delivery_pending(echo_ids, now=None):
     if not confirmed and not unconfirmed:
         return [], []
     try:
+        for mid in confirmed:
+            ent = pending.get(mid) or {}
+            _audit_send("delivery", ent.get("to") or "",
+                        ent.get("client_id") or "",
+                        "delivered_echo_confirmed")
         for mid in unconfirmed:
             ent = pending.get(mid) or {}
             _audit_send("delivery", ent.get("to") or "",
@@ -2410,6 +2537,245 @@ def _proactive_needs_tokenless_retry(data, require_message_id=False):
     return "prepare failed" in str(data.get("errmsg", ""))
 
 
+# --- Send hardening (2026-12-12 optimized fork) ----------------------------
+# Born from live incidents: outbound media intermittently HTTP 500s at
+# the Tencent CDN (cross-border / upload rate limiting — not fixable
+# locally), stale context_token returns ret=-2 'prepare failed' after
+# roughly 13 minutes, and server-ok does not mean handset-delivered.
+# The rules here: classify every failure, pace media sends, back off
+# on the upload step only, never blind-retry sendmessage, and report
+# delivery as a tri-state instead of a boolean.
+
+FAILURE_ADVICE = {
+    "cdn_5xx": "CDN upload 5xx (cross-border/rate-limit); back off and "
+               "retry later, do not burst",
+    "prepare_failed": "stale context_token signature; use proactive/"
+                      "tokenless channel or wait for a fresh inbound",
+    "context_stale": "cached context_token older than the stale "
+                     "threshold; skipped the doomed ctx attempt",
+    "token_expired": "bot login token expired; re-scan QR to log in",
+    "network": "network-layer failure; same-client_id retry is safe",
+    "app_error": "server application error; inspect errmsg, do not "
+                 "blind-retry",
+    "crypto_missing": "wrong python (no cryptography); use project venv",
+    "unknown": "unclassified failure; see audit log diagnostics",
+}
+
+
+def classify_send_failure(exc=None, data=None):
+    """Classify a send failure into a stable failure_class string.
+    Accepts an exception and/or a parsed response dict. Pure function,
+    offline-testable; never inspects message text or tokens."""
+    if isinstance(exc, CryptographyMissing):
+        return "crypto_missing"
+    if isinstance(exc, IlinkHTTPError):
+        if exc.status is not None and 500 <= int(exc.status) < 600:
+            return "cdn_5xx" if exc.step == "cdn_upload" else "app_error"
+        return "app_error"
+    if exc is not None:
+        if isinstance(exc, (urllib.error.URLError, TimeoutError,
+                            ConnectionError, OSError)):
+            return "network"
+        if "prepare failed" in str(exc):
+            return "prepare_failed"
+        return "unknown"
+    if isinstance(data, dict):
+        if data.get("code") == -14:
+            return "token_expired"
+        if data.get("ret") == -2 or \
+                "prepare failed" in str(data.get("errmsg", "")):
+            return "prepare_failed"
+        if data.get("code", 0) != 0 or not data.get("message_id"):
+            return "app_error"
+    return "unknown"
+
+
+def _failure_audit_fields(exc=None, data=None):
+    """Structured audit fields for a failure: class + step/status."""
+    fields = {"failure_class": classify_send_failure(exc, data)}
+    if isinstance(exc, IlinkHTTPError):
+        fields["step"] = exc.step
+        fields["status"] = exc.status
+    return fields
+
+
+def context_token_age(to_user_id, contacts=None, now=None):
+    """Age in seconds of the cached context_token for a user, or None
+    when there is no cached token / no timestamp. contacts entries
+    carry updated_at from the last inbound message."""
+    if contacts is None:
+        contacts = load_contacts()
+    ent = contacts.get(to_user_id) or {}
+    if not ent.get("context_token"):
+        return None
+    updated = ent.get("updated_at")
+    if not updated:
+        return None
+    now = int(now if now is not None else time.time())
+    return max(0, now - int(updated))
+
+
+def context_token_state(to_user_id, contacts=None, now=None):
+    """'missing' | 'fresh' | 'aging' | 'stale' for the cached ctx."""
+    age = context_token_age(to_user_id, contacts, now)
+    if age is None:
+        contacts = contacts if contacts is not None else load_contacts()
+        ent = contacts.get(to_user_id) or {}
+        return "aging" if ent.get("context_token") else "missing"
+    if age < CTX_FRESH_SECONDS:
+        return "fresh"
+    if age < CTX_STALE_SECONDS:
+        return "aging"
+    return "stale"
+
+
+def _media_throttle_wait(now=None, sleep=time.sleep):
+    """Enforce MEDIA_MIN_INTERVAL_SECONDS between media sends across
+    processes (timestamp file in the data dir). Returns seconds
+    waited. Never raises: pacing must not break a send outright."""
+    if MEDIA_MIN_INTERVAL_SECONDS <= 0:
+        return 0.0
+    now = time.time() if now is None else now
+    last = 0.0
+    try:
+        with open(MEDIA_THROTTLE_FILE) as f:
+            last = float(json.load(f).get("last_media_send_at", 0))
+    except Exception:
+        last = 0.0
+    wait = MEDIA_MIN_INTERVAL_SECONDS - (now - last)
+    waited = 0.0
+    if wait > 0:
+        sleep(wait)
+        waited = wait
+        now = now + wait
+    try:
+        _atomic_write(MEDIA_THROTTLE_FILE, lambda f: json.dump(
+            {"last_media_send_at": now}, f))
+    except Exception:
+        pass
+    return waited
+
+
+def _upload_media_with_backoff(to_user_id, data, media_type, token,
+                               sleep=time.sleep):
+    """_upload_media with pacing + bounded backoff on retryable
+    upload failures (cdn_5xx / network). Each attempt re-encrypts
+    with a fresh filekey and nothing has been delivered yet, so
+    retrying the upload cannot duplicate a message. Non-retryable
+    failures raise immediately."""
+    _media_throttle_wait(sleep=sleep)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return _upload_media(to_user_id, data, media_type, token)
+        except Exception as e:
+            cls = classify_send_failure(exc=e)
+            if cls not in ("cdn_5xx", "network") or \
+                    attempt >= MEDIA_UPLOAD_MAX_ATTEMPTS:
+                raise
+            delay = MEDIA_UPLOAD_BACKOFF_SECONDS[
+                min(attempt - 1, len(MEDIA_UPLOAD_BACKOFF_SECONDS) - 1)]
+            _audit_send("media", to_user_id, None, "upload_retry",
+                        error=_audit_error(e), attempt=attempt,
+                        **_failure_audit_fields(exc=e))
+            sleep(delay)
+
+
+def segment_text(text, max_chars=SEGMENT_MAX_CHARS):
+    """Split long text into <=max_chars segments, preferring paragraph
+    then sentence boundaries; never splits inside a segment when a
+    boundary exists in the back half. Pure function."""
+    text = text or ""
+    if len(text) <= max_chars:
+        return [text] if text else []
+    segments = []
+    rest = text
+    while len(rest) > max_chars:
+        window = rest[:max_chars]
+        cut = -1
+        for sep in ("\n\n", "\n", "。", "！", "？", ". ", "；", "，", " "):
+            idx = window.rfind(sep)
+            if idx >= max_chars // 2:
+                cut = idx + len(sep)
+                break
+        if cut <= 0:
+            cut = max_chars
+        segments.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip("\n")
+    if rest.strip():
+        segments.append(rest)
+    return [seg for seg in segments if seg.strip()]
+
+
+def _send_segmented(send_one, text, key=None, sleep=time.sleep):
+    """Drive a segmented send. send_one(segment_text, segment_key)
+    returns an exit code. Stops at the first failed segment and
+    reports its index — earlier segments are already delivered and
+    must not be resent (per-segment keys make a rerun idempotent).
+    Returns (exit_code, delivered_count, total)."""
+    segments = segment_text(text, SEGMENT_MAX_CHARS)
+    total = len(segments)
+    for i, seg in enumerate(segments):
+        seg_key = f"{key}-seg{i + 1}" if key else None
+        rc = send_one(seg, seg_key)
+        if rc != 0:
+            print(f"SEGMENT_FAILED:{i + 1}/{total}")
+            return rc, i, total
+        print(f"SEGMENT_OK:{i + 1}/{total}")
+        if i + 1 < total and SEGMENT_INTERVAL_SECONDS > 0:
+            sleep(SEGMENT_INTERVAL_SECONDS)
+    return 0, total, total
+
+
+def cmd_delivery_status(limit=50):
+    """Tri-state delivery view (JSON): pending echoes are
+    server_ok_pending_echo, audit-confirmed are
+    delivered_echo_confirmed, timed-out are unknown_no_echo.
+    Server-ok is never reported as delivered."""
+    pending = _load_delivery_pending()
+    now = int(time.time())
+    rows = []
+    for mid, ent in sorted(pending.items(),
+                           key=lambda kv: kv[1].get("at", 0),
+                           reverse=True)[:limit]:
+        age = now - int(ent.get("at", now))
+        rows.append({
+            "message_id": mid, "to": ent.get("to"),
+            "client_id": ent.get("client_id"), "kind": ent.get("kind"),
+            "age_sec": age,
+            "state": ("unknown_no_echo"
+                      if age > DELIVERY_ECHO_TIMEOUT
+                      else "server_ok_pending_echo")})
+    try:
+        with open(SEND_AUDIT_FILE) as f:
+            audit_lines = f.readlines()[-500:]
+    except Exception:
+        audit_lines = []
+    for line in reversed(audit_lines):
+        try:
+            ent = json.loads(line)
+        except Exception:
+            continue
+        if ent.get("direction") != "delivery":
+            continue
+        if ent.get("result") in ("delivered_echo_confirmed",
+                                 "unknown_no_echo", "no_echo"):
+            rows.append({
+                "message_id": None, "to": ent.get("to"),
+                "client_id": ent.get("client_id"), "kind": None,
+                "age_sec": now - int(ent.get("ts", now)),
+                "state": ("unknown_no_echo"
+                          if ent.get("result") == "no_echo"
+                          else ent.get("result"))})
+        if len(rows) >= limit:
+            break
+    print(json.dumps({"delivery": rows[:limit]},
+                     ensure_ascii=False))
+    return 0
+
+
+
 def _validate_send_text(text):
     """发送正文守卫：空正文、或以 -- 开头的正文一律拒绝。
     2026-10-27 00:11 事故：worker 的 send 命令丢了正文占位符 '-'，
@@ -2468,18 +2834,37 @@ def cmd_proactive(to_user_id, text, key=None):
     if not ctx:
         print("NO_CONTEXT_TOKEN")
         return 1
+    if context_token_state(to_user_id, contacts) == "stale":
+        # Cached ctx is past the stale threshold: the ctx attempt is
+        # doomed to ret=-2 'prepare failed'. Go tokenless directly
+        # instead of burning a round trip and muddying the audit.
+        age = context_token_age(to_user_id, contacts)
+        _audit_send("proactive", to_user_id, client_id, "ctx_stale_skip",
+                    attempt=0, failure_class="context_stale")
+        print(f"CTX_STALE:age={age}s using tokenless channel")
+        ctx = None
     try:
         t0 = time.time()
         data = _send_raw(to_user_id, ctx, text, token, client_id=client_id)
     except Exception as e:
         _audit_send("proactive", to_user_id, client_id, "exception",
-                    error=type(e).__name__, attempt=1)
+                    error=_audit_error(e), attempt=1)
         print(f"SEND_ERROR:{e}")
         return 1
-    retry = _proactive_needs_tokenless_retry(data, require_message_id=True)
+    retry = bool(ctx) and _proactive_needs_tokenless_retry(
+        data, require_message_id=True)
     _audit_send("proactive", to_user_id, client_id,
                 "app_error" if retry else "ok",
-                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+                elapsed_ms=int((time.time() - t0) * 1000), attempt=1,
+                **({} if not retry else _failure_audit_fields(data=data)))
+    if not ctx and _classify_send_response(
+            data, require_message_id=True) != "ok" and \
+            _classify_send_response(
+                data, require_message_id=True) != "token_expired":
+        cls = classify_send_failure(data=data)
+        print(f"PROACTIVE_FAILED:{cls}:{str(data)[:160]}")
+        print(f"ADVICE:{FAILURE_ADVICE.get(cls, '')}")
+        return 1
     if _classify_send_response(data, require_message_id=True) == "token_expired":
         return _report_token_status()
     if retry:
@@ -2490,7 +2875,7 @@ def cmd_proactive(to_user_id, text, key=None):
             data = _send_raw(to_user_id, None, text, token, client_id=client_id)
         except Exception as e:
             _audit_send("proactive", to_user_id, client_id, "exception",
-                        error=type(e).__name__, attempt=2)
+                        error=_audit_error(e), attempt=2)
             print(f"SEND_ERROR:{e}")
             return 1
         outcome2 = _classify_send_response(data, require_message_id=True)
@@ -2591,7 +2976,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             data = api("POST", "ilink/bot/sendmessage", body, token=token, timeout=40)
         except Exception as e:
             _audit_send("send", to_user_id, client_id, "exception",
-                        error=type(e).__name__, attempt=attempt)
+                        error=_audit_error(e), attempt=attempt)
             if attempt == 1:
                 time.sleep(5)
                 continue
@@ -2629,6 +3014,31 @@ def cmd_send(to_user_id, context_token, text, key=None):
         _clear_token_stale()
         print("SEND_OK")
         return 0
+
+
+def cmd_send_long(to_user_id, context_token, text, key=None):
+    """Segmented reply send for long text (see _send_segmented)."""
+    if text == "-":
+        text = sys.stdin.read()
+    rc, done, total = _send_segmented(
+        lambda seg, seg_key: cmd_send(to_user_id, context_token, seg,
+                                      key=seg_key),
+        text, key=key)
+    if rc == 0:
+        print(f"SEND_LONG_OK:{done}/{total}")
+    return rc
+
+
+def cmd_proactive_long(to_user_id, text, key=None):
+    """Segmented proactive push for long text."""
+    if text == "-":
+        text = sys.stdin.read()
+    rc, done, total = _send_segmented(
+        lambda seg, seg_key: cmd_proactive(to_user_id, seg, key=seg_key),
+        text, key=key)
+    if rc == 0:
+        print(f"PROACTIVE_LONG_OK:{done}/{total}")
+    return rc
 
 
 def _typing_ticket(to_user_id, token, force=False):
@@ -2700,8 +3110,7 @@ def cmd_typing(to_user_id, status_word):
 
 
 def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    from cryptography.hazmat.primitives.padding import PKCS7
+    Cipher, algorithms, modes, PKCS7 = _import_crypto()
     padder = PKCS7(128).padder()
     padded = padder.update(data) + padder.finalize()
     enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
@@ -2765,8 +3174,11 @@ def _upload_media(to_user_id, data, media_type, token):
         f"{quote(upload_param, safe='')}&filekey={filekey}")
     req = urllib.request.Request(url, data=ciphertext, method="POST",
                                  headers={"Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        download_param = resp.headers.get("x-encrypted-param")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            download_param = resp.headers.get("x-encrypted-param")
+    except urllib.error.HTTPError as e:
+        raise _http_error("cdn_upload", e) from e
     if not download_param:
         raise RuntimeError("CDN upload: no x-encrypted-param header")
     return {
@@ -2850,24 +3262,31 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     if not key:
         client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
     try:
-        up = _upload_media(to_user_id, data, media_type, token)
+        up = _upload_media_with_backoff(to_user_id, data, media_type, token)
         item = _media_item(path, up, media_type, playtime_ms)
         t0 = time.time()
         data_resp = _send_item_raw(to_user_id, context_token, item, token,
                                    client_id=client_id)
     except Exception as e:
         _audit_send("media", to_user_id, client_id, "exception",
-                    error=type(e).__name__)
-        print(f"SEND_ERROR:{e}")
+                    error=_audit_error(e),
+                    **_failure_audit_fields(exc=e))
+        cls = classify_send_failure(exc=e)
+        print(f"SEND_ERROR:{cls}:{e}")
+        print(f"ADVICE:{FAILURE_ADVICE.get(cls, '')}")
         return 1
     outcome = _classify_send_response(data_resp, require_message_id=True)
     _audit_send("media", to_user_id, client_id,
                 "ok" if outcome == "ok" else "app_error",
-                elapsed_ms=int((time.time() - t0) * 1000))
+                elapsed_ms=int((time.time() - t0) * 1000),
+                **({} if outcome == "ok"
+                   else _failure_audit_fields(data=data_resp)))
     if outcome == "token_expired":
         return _report_token_status()
     if outcome != "ok":
-        print(f"SEND_FAILED:{str(data_resp)[:200]}")
+        cls = classify_send_failure(data=data_resp)
+        print(f"SEND_FAILED:{cls}:{str(data_resp)[:160]}")
+        print(f"ADVICE:{FAILURE_ADVICE.get(cls, '')}")
         return 1
     if key:
         try:
@@ -2929,6 +3348,12 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     if not ctx:
         print("NO_CONTEXT_TOKEN")
         return 1
+    if context_token_state(to_user_id, contacts) == "stale":
+        age = context_token_age(to_user_id, contacts)
+        _audit_send("media", to_user_id, None, "ctx_stale_skip",
+                    attempt=0, failure_class="context_stale")
+        print(f"CTX_STALE:age={age}s using tokenless channel")
+        ctx = None
     if not key:
         client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
     try:
@@ -2943,13 +3368,13 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     try:
         with open(path, "rb") as f:
             data = f.read()
-        up = _upload_media(to_user_id, data, media_type, token)
+        up = _upload_media_with_backoff(to_user_id, data, media_type, token)
         item = _media_item(path, up, media_type, playtime_ms)
         t0 = time.time()
         data_resp = _send_item_raw(to_user_id, ctx, item, token, client_id=client_id)
     except Exception as e:
         _audit_send("media", to_user_id, client_id, "exception",
-                    error=type(e).__name__, attempt=1)
+                    error=_audit_error(e), attempt=1)
         print(f"SEND_ERROR:{e}")
         return 1
     outcome = _classify_send_response(data_resp, require_message_id=True)
@@ -2958,6 +3383,11 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
                 elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
     if outcome == "token_expired":
         return _report_token_status()
+    if outcome != "ok" and not ctx:
+        cls = classify_send_failure(data=data_resp)
+        print(f"PROACTIVE_FAILED:{cls}:{str(data_resp)[:160]}")
+        print(f"ADVICE:{FAILURE_ADVICE.get(cls, '')}")
+        return 1
     if outcome != "ok":
         try:
             t0 = time.time()
@@ -2965,7 +3395,7 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
                                        client_id=client_id)
         except Exception as e:
             _audit_send("media", to_user_id, client_id, "exception",
-                        error=type(e).__name__, attempt=2)
+                        error=_audit_error(e), attempt=2)
             print(f"SEND_ERROR:{e}")
             return 1
         outcome = _classify_send_response(data_resp, require_message_id=True)
@@ -3714,6 +4144,25 @@ def cmd_preflight():
             _check(name, True, path)
         else:
             _check(name, False, f"{path} not writable")
+    # Environment traps that once masqueraded as 'token expired':
+    # a hook/cron that forgets ILINK_DATA_DIR polls an empty default
+    # dir and reports NO_TOKEN forever; system python3 without
+    # cryptography breaks media AES silently. Name both plainly.
+    # Warnings, not failures: preflight runs pre-login by design.
+    if os.environ.get("ILINK_DATA_DIR"):
+        print(f"PREFLIGHT ILINK_DATA_DIR: PASS "
+              f"({os.environ['ILINK_DATA_DIR']})")
+    else:
+        print("PREFLIGHT ILINK_DATA_DIR: WARN (unset — using "
+              "script-dir default; hooks/cron MUST export "
+              "ILINK_DATA_DIR or poll sees an empty dir and "
+              "misreports token expiry)")
+    print("PREFLIGHT session file: "
+          + ("PASS (present; existence only, contents not read)"
+             if os.path.isfile(SESSION_FILE)
+             else "WARN (absent — not logged in yet, or wrong "
+                  "ILINK_DATA_DIR)"))
+    print(f"PREFLIGHT interpreter: PASS ({sys.executable})")
     for name, ok, detail in results:
         print(f"PREFLIGHT {name}: {'PASS' if ok else 'FAIL'} ({detail})")
     failed = [n for n, ok, _ in results if not ok]
@@ -3859,15 +4308,31 @@ def main(argv):
             return 2
         return cmd_unsubscribe(argv[2])
     if cmd == "send":
-        if not _need(argv, 5, "ilink.py send <to> <ctx> <text> [--key <id>]"):
+        if not _need(argv, 5, "ilink.py send <to> <ctx> <text> [--key <id>] [--segment]"):
             return 2
         key, _ = _pop_key(argv[5:])
+        if "--segment" in argv[5:]:
+            return cmd_send_long(argv[2], argv[3], argv[4], key=key)
         return cmd_send(argv[2], argv[3], argv[4], key=key)
     if cmd == "proactive":
-        if not _need(argv, 4, "ilink.py proactive <to> <text> [--key <id>]"):
+        if not _need(argv, 4, "ilink.py proactive <to> <text> [--key <id>] [--segment]"):
             return 2
         key, _ = _pop_key(argv[4:])
+        if "--segment" in argv[4:]:
+            return cmd_proactive_long(argv[2], argv[3], key=key)
         return cmd_proactive(argv[2], argv[3], key=key)
+    if cmd == "delivery-status":
+        limit = 50
+        args = argv[2:]
+        if "--limit" in args:
+            i = args.index("--limit")
+            if i + 1 < len(args):
+                parsed = _int_arg(args[i + 1],
+                                  "ilink.py delivery-status [--limit N]")
+                if parsed is None:
+                    return 2
+                limit = parsed
+        return cmd_delivery_status(limit)
     if cmd == "typing":
         if not _need(argv, 4, "ilink.py typing <to> <start|stop>"):
             return 2

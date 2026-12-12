@@ -27,6 +27,22 @@
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
+# Hardening (optimized fork): ilink.py locates its data dir via
+# ILINK_DATA_DIR. A hook that forgets to export it polls an empty
+# default dir and misreports "token expired" forever (live incident
+# 2026-12-11). Export it explicitly, and run ilink.py with a python
+# that has cryptography (media AES) — the project venv if present.
+export ILINK_DATA_DIR="${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}"
+ILINK_PY="${ILINK_PY:-}"
+if [ -z "$ILINK_PY" ]; then
+  for _cand in "$HOME/workspace/wechat-ilink-muse-bridge/.venv/bin/python" \
+               "$(dirname "$0")/../../.venv/bin/python" \
+               "$ILINK_DATA_DIR/.venv/bin/python"; do
+    if [ -x "$_cand" ]; then ILINK_PY="$_cand"; break; fi
+  done
+fi
+[ -n "$ILINK_PY" ] && [ -x "$ILINK_PY" ] || ILINK_PY=python3
+
 # Paths are parameterized for this public example. In production these point
 # at the bridge's data dir and the hook state dir.
 BRIDGE=${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}
@@ -75,6 +91,63 @@ log_line() {
   [ "$DRY" = "1" ] && return 0
   echo "[$(now)] $1" >> "$POLLLOG"
   trim_poll_log
+}
+
+# Inbound media enrichment (optimized fork): for each non-text msg in
+# the pending tmp file, run tools/bridge_media_inbound.py (it consumes
+# the media_path poll already downloaded; never re-downloads) and
+# merge media_info/worker_summary into the entry. Failure only logs,
+# never blocks the batch. Missing glue script = skip (text flow
+# unaffected). Glue lookup: $BRIDGE/bridge_media_inbound.py first,
+# then the repo tools/ copy next to this example.
+enrich_media_pending() {
+  local pend="$1" n i kind msg res tmp2 glue=""
+  for _g in "$BRIDGE/bridge_media_inbound.py" \
+            "$(dirname "$0")/../../tools/bridge_media_inbound.py"; do
+    if [ -f "$_g" ]; then glue="$_g"; break; fi
+  done
+  [ -n "$glue" ] || return 0
+  [ -s "$pend" ] || return 0
+  n=$(jq '[.msgs[]?] | length' "$pend" 2>/dev/null || echo 0)
+  [ "${n:-0}" -gt 0 ] 2>/dev/null || return 0
+  jq -e '[.msgs[]? | select((.kind // "text") != "text")] | length > 0' \
+    "$pend" >/dev/null 2>&1 || return 0
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    kind=$(jq -r ".msgs[$i].kind // \"text\"" "$pend" 2>/dev/null || echo text)
+    if [ "$kind" != "text" ]; then
+      msg=$(jq -c ".msgs[$i]" "$pend" 2>/dev/null || true)
+      if [ -n "$msg" ]; then
+        res=$(printf '%s' "$msg" | ILINK_DATA_DIR="$BRIDGE" python3 "$glue" 2>/dev/null || echo '{}')
+        tmp2="$pend.enrich.$$"
+        if jq --argjson res "$res" \
+          ".msgs[$i].media_info = (\$res | {action, kind, file_name, size_bytes, mime, local_path, text_preview, transcript, voice_duration_ms}) | .msgs[$i].worker_summary = (\$res.worker_summary // \"\")" \
+          "$pend" > "$tmp2" 2>/dev/null; then
+          mv "$tmp2" "$pend"
+        else
+          rm -f "$tmp2"
+          log_line "MEDIA_ENRICH_FAILED: msg index $i kind $kind"
+        fi
+      fi
+    fi
+    i=$((i + 1))
+  done
+}
+
+# Daily media prune (optimized fork): orphan .part fragments >24h +
+# ilink.py prune-media (30d/500MB), background, at most once a day.
+maybe_prune_media() {
+  [ "$DRY" = "1" ] && return 0
+  local stamp="$STATE_DIR/last_prune.date" today
+  today=$(date +%F)
+  if [ -f "$stamp" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$today" ]; then
+    return 0
+  fi
+  printf '%s' "$today" > "$stamp.tmp.$$" && mv "$stamp.tmp.$$" "$stamp"
+  (
+    find "$BRIDGE/media" -type f -name '*.part' -mmin +1440 -delete 2>/dev/null || true
+    ILINK_DATA_DIR="$BRIDGE" "$ILINK_PY" "${ILINK_CLIENT:-$BRIDGE/ilink.py}" prune-media >/dev/null 2>&1 || true
+  ) &
 }
 
 # poll.log 上限：health 只读最后一行，但脚本只追加从不截断，文件会
@@ -134,7 +207,7 @@ flush_commit_pending() {
     return 0
   fi
   payload=$(jq -c '.' "$COMMIT_PENDING")
-  if printf '%s' "$payload" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
+  if printf '%s' "$payload" | "$ILINK_PY" "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
     rm -f "$COMMIT_PENDING"
     log "retried pending commit OK"
     return 0
@@ -178,7 +251,7 @@ case "$vc_last" in ''|*[!0-9]*) vc_last=0 ;; esac
 if [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge 3600 ]; then
   aset vc_last "$NOW"
   if [ "$DRY" != "1" ]; then
-    (python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" version-check --notify >/dev/null 2>&1 &) || true
+    ("$ILINK_PY" "${ILINK_CLIENT:-$BRIDGE/ilink.py}" version-check --notify >/dev/null 2>&1 &) || true
   else
     silent "dry-run: would run version-check --notify"
   fi
@@ -211,7 +284,7 @@ if [ -s "$PENDING" ]; then
     owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
     sender=$(jq -r '.msgs[0].from_user_id // empty' "$PENDING" 2>/dev/null || true)
     if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
-      python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
+      "$ILINK_PY" "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
     fi
     # 卡住告警：积压起点距今 >=10 分钟且距上次告警 >=1 小时，随 wake 带出
     extra=""
@@ -241,7 +314,7 @@ else
   # 是纯拉取（不推进游标、不记去重），超时只是本轮无结果、下轮重拉，
   # 但能防止病态媒体批次把队列拖住数十分钟（单实例锁会让后续轮次
   # 安静退出，队列实际停滞）。
-  out=$(timeout 120 python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" poll 2>/dev/null || true)
+  out=$(timeout 120 "$ILINK_PY" "${ILINK_CLIENT:-$BRIDGE/ilink.py}" poll 2>/dev/null || true)
 
   if [[ "$out" == TOKEN_STALE* ]]; then
     # -14 退避窗口内：token 可能自愈，不告警、不记 poll 故障，下轮再看
@@ -296,6 +369,7 @@ else
       silent "poll error"
     fi
   else
+    maybe_prune_media
     # 轮询成功：先做恢复记账（曾告警过的异常恢复了要报平安）
     recovered=""
     exp_since=$(astate exp_since)
@@ -328,7 +402,7 @@ else
       if [ "$DRY" != "1" ] && [ -n "$commit_json" ]; then
         local ctmp="$COMMIT_PENDING.tmp.$$"
         printf '%s' "$commit_json" > "$ctmp" && mv "$ctmp" "$COMMIT_PENDING"
-        if printf '%s' "$commit_json" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
+        if printf '%s' "$commit_json" | "$ILINK_PY" "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
           rm -f "$COMMIT_PENDING"
         else
           echo "[$(now)] COMMIT_FAILED: payload kept in $COMMIT_PENDING, retried next round" >> "$POLLLOG"
@@ -344,6 +418,7 @@ else
         # 原子写入 pending（只写 msgs，保持队列文件既有格式）
         tmp="$PENDING.tmp.$$"
         printf '%s' "$out" | jq -c '{msgs}' > "$tmp"
+        enrich_media_pending "$tmp"
         mv "$tmp" "$PENDING"
         log "received $cnt messages"
         # Light the "typing..." indicator the moment the batch lands (owner
@@ -352,7 +427,7 @@ else
         owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
         sender=$(printf '%s' "$out" | jq -r '.msgs[0].from_user_id // empty' 2>/dev/null || true)
         if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
-          python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
+          "$ILINK_PY" "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
         fi
         do_commit
         rec_extra=""

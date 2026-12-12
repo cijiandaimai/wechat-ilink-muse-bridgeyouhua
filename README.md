@@ -1,5 +1,8 @@
 # wechat-ilink-muse-bridge
 
+> **优化版说明**：本仓库是 [gfydfhcf/wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge)（MIT）的复刻优化版，保留原 LICENSE 与作者署名。优化内容（媒体节流退避、失败分类、context_token 新鲜度、QR 实时刷新、送达三态、长消息分段、环境自检、文件互传胶水）见 [CHANGELOG-optimized.md](CHANGELOG-optimized.md)。
+
+
 [![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
