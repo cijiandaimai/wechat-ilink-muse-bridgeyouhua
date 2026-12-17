@@ -275,6 +275,8 @@ if [ -f "$PROC" ] && [ "${pending_msgs:-0}" -eq 0 ] && [ -n "$(find "$PROC" -cmi
   fi
 fi
 
+# 空队列自愈：msgs为空的残留文件会让下面分支永远silent、永不poll
+if [ -s "$PENDING" ] && [ "$(queue_count "$PENDING")" -eq 0 ]; then rm -f "$PENDING"; fi
 # 有未处理的消息（上一轮拉到、agent 还没吃完）：直接 wake，不再拉新的
 if [ -s "$PENDING" ]; then
   cnt=$(queue_count "$PENDING")
